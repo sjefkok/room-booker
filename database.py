@@ -1,4 +1,5 @@
 import gspread
+from gspread.utils import ValueInputOption, rowcol_to_a1
 from google.oauth2.service_account import Credentials
 import streamlit as st
 from datetime import datetime, date, timedelta
@@ -234,21 +235,6 @@ def save_allocations(allocations: list[dict]):
     _invalidate_cache("allocations")
 
 
-def clear_allocations_for_week(week_start: str, week_end: str):
-    ws = _get_worksheet("allocations")
-    rows = ws.get_all_values()
-    # Find rows to delete (reverse order to preserve indices)
-    to_delete = []
-    for i, row in enumerate(rows):
-        if i == 0:
-            continue
-        if len(row) > 3 and row[3] >= week_start and row[3] <= week_end:
-            to_delete.append(i + 1)
-    for idx in reversed(to_delete):
-        ws.delete_rows(idx)
-    _invalidate_cache("allocations")
-
-
 def _enrich_allocation(a: dict, rooms_by_id: dict) -> dict:
     a = dict(a)  # copy to avoid mutating cache
     room = rooms_by_id.get(a.get("room_id"))
@@ -323,6 +309,41 @@ def cancel_direct_booking(booking_id: int):
         _invalidate_cache("direct_bookings")
 
 
+def create_direct_bookings(room_id: int, dates: list[str], project_name: str,
+                           requester: str, team_size: int):
+    """Book one room on the given dates (admin: works in any week, also after the deadline)."""
+    ws = _get_worksheet("direct_bookings")
+    next_id = _next_id("direct_bookings")
+    created_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    _api_call(ws.append_rows, [
+        [next_id + i, room_id, d, project_name, requester, team_size, created_at]
+        for i, d in enumerate(dates)
+    ])
+    _invalidate_cache("direct_bookings")
+
+
+def move_booking(source: str, booking_id: int, room_id: int, date_str: str):
+    """Move an allocation (source 'allocation') or direct booking to another room and/or day."""
+    ws_name = "allocations" if source == "allocation" else "direct_bookings"
+    cols = SHEET_HEADERS[ws_name]
+    i_room, i_date, i_proj = cols.index("room_id"), cols.index("date"), cols.index("project_name")
+    ws = _get_worksheet(ws_name)
+    rows = _api_call(ws.get_all_values)
+    target = next((r for r in rows[1:] if r[0] == str(booking_id)), None)
+    if target is None:
+        return
+    slot = (target[i_room], target[i_date], target[i_proj])
+    updates = []
+    # Exact duplicate rows (hidden by the dedup on read) move along, else they reappear in the old slot
+    for n, r in enumerate(rows[1:], start=2):
+        if (r[i_room], r[i_date], r[i_proj]) == slot:
+            updates.append({"range": rowcol_to_a1(n, i_room + 1), "values": [[room_id]]})
+            updates.append({"range": rowcol_to_a1(n, i_date + 1), "values": [[date_str]]})
+    # RAW keeps ISO dates as text; USER_ENTERED would turn them into sheet dates
+    _api_call(ws.batch_update, updates, value_input_option=ValueInputOption.raw)
+    _invalidate_cache(ws_name)
+
+
 # ── Queries ───────────────────────────────────────────────────────────────────
 
 def get_booked_room_ids_for_date(date_str: str):
@@ -337,6 +358,13 @@ def get_booked_room_ids_for_date(date_str: str):
         if date_str in days:
             block_ids.add(b["room_id"])
     return alloc_ids | direct_ids | block_ids
+
+
+def get_room_conflicts(room_id: int, dates: list[str]) -> list[str]:
+    """Dates on which room_id is already allocated, booked or blocked, read fresh from the sheet."""
+    for ws_name in ("allocations", "direct_bookings", "room_blocks"):
+        _invalidate_cache(ws_name)
+    return [d for d in dates if room_id in get_booked_room_ids_for_date(d)]
 
 
 def get_week_fairness(week_start: str, week_end: str):

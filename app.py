@@ -1,6 +1,7 @@
 import streamlit as st
 import pandas as pd
 import base64
+import hmac
 import os
 from datetime import date, datetime, timedelta
 
@@ -12,22 +13,7 @@ import allocation as alloc
 def _auto_allocate():
     """Run allocation for any week where the deadline has passed but requests
     are still pending (i.e. not yet allocated)."""
-    for monday in alloc.get_available_weeks():
-        if not alloc.is_after_deadline(monday):
-            continue
-        week_start = monday.isoformat()
-        # Force fresh read from sheet (bypass cache) to avoid race conditions
-        db._invalidate_cache("requests")
-        requests = db.get_requests_for_week(week_start)
-        if not requests:
-            continue
-        # Keep a copy of requests, delete originals, then allocate using the copy.
-        # This prevents double allocation from concurrent page loads.
-        req_copies = [dict(r) for r in requests]
-        for req in requests:
-            db.delete_request(req["id"], keep_archive=True)
-        result = alloc.run_allocation(week_start, prefetched_requests=req_copies)
-        # Show allocation result to user
+    for monday, result in alloc.allocate_due_weeks():
         st.toast(f"✅ Auto-allocated Week {monday.isocalendar()[1]}: "
                  f"{len(result['allocations'])} room(s) assigned, "
                  f"{len(result['unmet'])} unmet.")
@@ -60,6 +46,14 @@ def _week_label(monday: date) -> str:
 
 def _get_week_range(monday: date) -> tuple[str, str]:
     return monday.isoformat(), (monday + timedelta(days=4)).isoformat()
+
+
+def _day_label(d: date) -> str:
+    return f"{DAY_NAMES[d.weekday()]} {d.strftime('%d %b')}"
+
+
+def _room_label(room: dict) -> str:
+    return f"{room['name']} ({room['capacity']}p, {room['floor']})"
 
 
 
@@ -451,7 +445,10 @@ elif page == "🔒 Admin":
     if not st.session_state.admin_authenticated:
         password = st.text_input("Password", type="password")
         if st.button("🔑 Login", type="primary"):
-            if password == "Selma":
+            expected = str(st.secrets.get("admin_password", ""))
+            if not expected:
+                st.error("Admin login is not configured. Contact the app owner.")
+            elif hmac.compare_digest(password.encode(), expected.encode()):
                 st.session_state.admin_authenticated = True
                 st.rerun()
             else:
@@ -460,6 +457,131 @@ elif page == "🔒 Admin":
         if st.sidebar.button("🚪 Logout Admin"):
             st.session_state.admin_authenticated = False
             st.rerun()
+
+        # ── Adjust Planning ───────────────────────────────────────────
+        st.subheader("🗓️ Adjust Planning")
+        st.caption("Add, move or remove bookings in any week, also after the deadline and in the "
+                   "current week. Reserved rooms are managed under Block a Room.")
+
+        if "plan_msg" in st.session_state:
+            st.success(st.session_state.pop("plan_msg"))
+
+        today = date.today()
+        rooms = db.get_all_rooms()
+        rooms_by_id = {r["id"]: r for r in rooms}
+        plan_weeks = {_week_label(m): m for m in alloc.get_available_weeks()}
+        plan_monday = plan_weeks[st.selectbox("Week", list(plan_weeks), key="plan_week")]
+        open_days = [d for d in alloc.week_dates(plan_monday) if d >= today]
+
+        if alloc.is_before_deadline(plan_monday):
+            st.info("Requests for this week are still open. Rooms you book here are kept "
+                    "and skipped by the allocation.")
+
+        if not open_days:
+            st.info("All days of this week have passed.")
+        else:
+            add_tab, change_tab = st.tabs(["➕ Add booking", "🔀 Move or remove booking"])
+
+            with add_tab:
+                col1, col2, col3 = st.columns([2, 2, 1])
+                with col1:
+                    add_project = st.text_input("Project name", placeholder="e.g. Project Phoenix",
+                                                key="plan_add_project")
+                with col2:
+                    add_requester = st.text_input("Requester", placeholder="e.g. John Smith",
+                                                  key="plan_add_requester")
+                with col3:
+                    add_size = st.number_input("Team size", min_value=1, max_value=10, value=4,
+                                               key="plan_add_size")
+                add_days = [d.isoformat() for d in st.multiselect(
+                    "Days", open_days, format_func=_day_label, key="plan_add_days")]
+                taken = set().union(*(db.get_booked_room_ids_for_date(d) for d in add_days))
+                add_room = st.selectbox("Room (free on all selected days)",
+                                        [r["id"] for r in rooms if r["id"] not in taken],
+                                        format_func=lambda rid: _room_label(rooms_by_id[rid]),
+                                        key="plan_add_room")
+                if add_room is not None and rooms_by_id[add_room]["capacity"] < add_size:
+                    st.warning("This room is smaller than the team.")
+
+                if st.button("➕ Add booking", type="primary", key="plan_add_btn"):
+                    if not add_project.strip() or not add_requester.strip():
+                        st.error("Please fill in project name and requester.")
+                    elif not add_days:
+                        st.error("Select at least one day.")
+                    elif add_room is None:
+                        st.error("No room is free on all selected days.")
+                    else:
+                        conflicts = db.get_room_conflicts(add_room, add_days)
+                        if conflicts:
+                            st.error("Room is no longer free on: " + ", ".join(
+                                _day_label(date.fromisoformat(c)) for c in conflicts))
+                        else:
+                            db.create_direct_bookings(add_room, add_days, add_project.strip(),
+                                                      add_requester.strip(), add_size)
+                            st.session_state.plan_msg = (
+                                f"✅ {rooms_by_id[add_room]['name']} booked for "
+                                f"**{add_project.strip()}** — {len(add_days)} day(s).")
+                            st.rerun()
+
+            with change_tab:
+                week_start, week_end = _get_week_range(plan_monday)
+                week_bookings = (
+                    [dict(b, source="allocation") for b in db.get_allocations_for_week(week_start, week_end)]
+                    + [dict(b, source="direct") for b in db.get_direct_bookings_for_week(week_start, week_end)]
+                )
+                bookings = {f"{b['source']}_{b['id']}": b
+                            for b in sorted(week_bookings, key=lambda b: (b["date"], b["room_name"]))
+                            if b["date"] >= today.isoformat()}
+                if not bookings:
+                    st.info("No bookings from today onwards in this week.")
+                else:
+                    sel = st.selectbox(
+                        "Booking", list(bookings), key="plan_booking",
+                        format_func=lambda k: (
+                            f"{_day_label(date.fromisoformat(bookings[k]['date']))} — "
+                            f"{bookings[k]['room_name']} — {bookings[k]['project_name']} "
+                            f"({bookings[k]['requester']}, {bookings[k]['team_size']}p)"),
+                    )
+                    b = bookings[sel]
+                    old_day = date.fromisoformat(b["date"])
+                    col1, col2 = st.columns(2)
+                    with col1:
+                        new_day = st.selectbox("New day", open_days, index=open_days.index(old_day),
+                                               format_func=_day_label, key=f"plan_day_{sel}")
+                    taken = db.get_booked_room_ids_for_date(new_day.isoformat())
+                    with col2:
+                        new_room = st.selectbox("New room", [r["id"] for r in rooms if r["id"] not in taken],
+                                                format_func=lambda rid: _room_label(rooms_by_id[rid]),
+                                                key=f"plan_room_{sel}")
+                    if new_room is None:
+                        st.info("No room is free on that day.")
+                    elif rooms_by_id[new_room]["capacity"] < b["team_size"]:
+                        st.warning("This room is smaller than the team.")
+
+                    col1, col2 = st.columns(2)
+                    with col1:
+                        if st.button("🔀 Move booking", type="primary", disabled=new_room is None,
+                                     key="plan_move_btn"):
+                            if db.get_room_conflicts(new_room, [new_day.isoformat()]):
+                                st.error("This room is no longer free on that day.")
+                            else:
+                                db.move_booking(b["source"], b["id"], new_room, new_day.isoformat())
+                                st.session_state.plan_msg = (
+                                    f"✅ **{b['project_name']}** moved to "
+                                    f"{rooms_by_id[new_room]['name']} on {_day_label(new_day)}.")
+                                st.rerun()
+                    with col2:
+                        if st.button("❌ Remove booking", key="plan_remove_btn"):
+                            if b["source"] == "allocation":
+                                db.cancel_allocation(b["id"])
+                            else:
+                                db.cancel_direct_booking(b["id"])
+                            st.session_state.plan_msg = (
+                                f"✅ **{b['project_name']}** removed from {b['room_name']} "
+                                f"on {_day_label(old_day)}.")
+                            st.rerun()
+
+        st.markdown("---")
 
         # ── Block a Room ──────────────────────────────────────────────
         st.subheader("🔒 Block a Room")
@@ -475,10 +597,7 @@ elif page == "🔒 Admin":
             project_name = st.text_input("Project name", placeholder="e.g. Project Phoenix",
                                          key="admin_project")
         with col2:
-            available_weeks = alloc.get_available_weeks()
-            # Exclude weeks where deadline has passed — rooms already allocated
-            blockable_weeks = [m for m in available_weeks if alloc.is_before_deadline(m)]
-            week_options = {_week_label(m): m for m in blockable_weeks}
+            week_options = {_week_label(m): m for m in alloc.get_available_weeks()}
             selected_week_label = st.selectbox("Week", list(week_options.keys()),
                                                key="admin_week")
             requester = st.text_input("Requester", placeholder="e.g. John Smith",
@@ -490,7 +609,8 @@ elif page == "🔒 Admin":
         selected_days = []
         for i, d in enumerate(days):
             with day_cols[i]:
-                if st.checkbox(DAY_NAMES[i], key=f"block_day_{d.isoformat()}"):
+                if st.checkbox(DAY_NAMES[i], key=f"block_day_{d.isoformat()}",
+                               disabled=d < date.today()):
                     selected_days.append(d.isoformat())
 
         if st.button("🔒 Block Room", type="primary", use_container_width=True):
@@ -500,20 +620,14 @@ elif page == "🔒 Admin":
                 st.error("Select at least one day.")
             else:
                 selected_room = room_options[selected_room_label]
-                # Check if room is already blocked for any of the selected days
-                existing_blocks = db.get_room_blocks_for_week(selected_monday.isoformat())
-                conflicts = []
-                for block in existing_blocks:
-                    if block["room_id"] == selected_room["id"]:
-                        block_days = [bd.strip() for bd in str(block["days"]).split(",")]
-                        for sd in selected_days:
-                            if sd in block_days:
-                                conflicts.append(sd)
+                # After the deadline the room may already be allocated, so check all bookings
+                conflicts = db.get_room_conflicts(selected_room["id"], selected_days)
                 if conflicts:
                     conflict_names = ", ".join(
                         DAY_NAMES[date.fromisoformat(c).weekday()] for c in conflicts
                     )
-                    st.error(f"Room is already blocked on: {conflict_names}")
+                    st.error(f"Room is already booked or blocked on: {conflict_names}. "
+                             f"Free it first under Adjust Planning or Current Room Blocks.")
                 else:
                     db.create_room_block(
                         room_id=selected_room["id"],

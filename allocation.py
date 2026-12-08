@@ -2,22 +2,28 @@
 Allocation engine for the Room Booker.
 
 Implements the optimised round-based allocation algorithm:
-1. Requests are collected per week (deadline: Thursday 17:00).
+1. Requests are collected per week (deadline: the Friday before, 16:00 Dutch time).
 2. After the deadline the engine allocates rooms in rounds:
    - Round 1: every project gets at most 1 day.
    - Round 2: every project gets a 2nd day, etc.
    - Within each round, overbooked days are resolved by removing the project
-     with the MOST alternative days first (maximises total fulfilled requests).
+     that is best served so far (highest share of its requested days already
+     allocated); on a tie, the project with the most alternative days goes first.
    - Room assignment: smallest room whose capacity >= team_size.
-3. After allocation, remaining free rooms can be booked directly (first-come).
+3. After allocation, the admin can still add, move or remove bookings in any week.
 """
 
 from __future__ import annotations
 
+import threading
 from datetime import date, datetime, timedelta
 from collections import defaultdict
+from zoneinfo import ZoneInfo
 
 import database as db
+
+# Deadlines follow Dutch office time, whatever the server clock (Streamlit Cloud runs on UTC)
+DEADLINE_TZ = ZoneInfo("Europe/Amsterdam")
 
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
@@ -39,13 +45,11 @@ def week_dates(monday: date) -> list[date]:
 
 
 def is_before_deadline(target_monday: date) -> bool:
-    """True if we're still before Friday 16:00 CEST of the week BEFORE target_monday."""
-    now = datetime.now()
-    # Deadline = Friday 16:00 CEST = 14:00 UTC (Streamlit Cloud runs UTC).
+    """True if we're still before Friday 16:00 Dutch time of the week BEFORE target_monday."""
     deadline_friday = target_monday - timedelta(days=3)  # Monday - 3 = Friday before
     deadline = datetime(deadline_friday.year, deadline_friday.month,
-                        deadline_friday.day, 14, 0, 0)
-    return now < deadline
+                        deadline_friday.day, 16, 0, 0, tzinfo=DEADLINE_TZ)
+    return datetime.now(DEADLINE_TZ) < deadline
 
 
 def is_after_deadline(target_monday: date) -> bool:
@@ -93,12 +97,12 @@ def run_allocation(week_start: str, prefetched_requests: list | None = None) -> 
         }
     """
     monday = date.fromisoformat(week_start)
-    week_end = (monday + timedelta(days=4)).isoformat()
     days = week_dates(monday)
     day_strs = [d.isoformat() for d in days]
 
-    # Clear previous allocations for this week
-    db.clear_allocations_for_week(week_start, week_end)
+    # Existing allocations are kept, so a request saved after an earlier run only gets free rooms
+    for ws_name in ("allocations", "direct_bookings", "room_blocks"):
+        db._invalidate_cache(ws_name)
 
     # Load requests
     requests = prefetched_requests if prefetched_requests is not None else db.get_requests_for_week(week_start)
@@ -244,3 +248,35 @@ def run_allocation(week_start: str, prefetched_requests: list | None = None) -> 
         "unmet": unmet,
         "summary": summary,
     }
+
+
+# ── Automatic run after the deadline ─────────────────────────────────────────
+
+# Shared by all user sessions: Streamlit runs them as threads of one process
+_allocation_lock = threading.Lock()
+
+
+def allocate_due_weeks() -> list[tuple[date, dict]]:
+    """Allocate every week whose deadline has passed and that still has pending requests.
+
+    Called on each page load; returns (monday, run_allocation result) per allocated week.
+    """
+    due = [m for m in get_available_weeks() if is_after_deadline(m)]
+    # Cached check first, so page loads only wait for the lock when there is work to do
+    if not any(db.get_requests_for_week(m.isoformat()) for m in due):
+        return []
+    results = []
+    with _allocation_lock:
+        for monday in due:
+            week_start = monday.isoformat()
+            # Fresh read: a session that held the lock before us may already have allocated them
+            db._invalidate_cache("requests")
+            requests = db.get_requests_for_week(week_start)
+            if not requests:
+                continue
+            # Delete the requests before allocating, so a run that fails halfway is not repeated
+            req_copies = [dict(r) for r in requests]
+            for req in requests:
+                db.delete_request(req["id"], keep_archive=True)
+            results.append((monday, run_allocation(week_start, prefetched_requests=req_copies)))
+    return results
